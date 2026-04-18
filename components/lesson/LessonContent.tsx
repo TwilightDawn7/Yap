@@ -1,0 +1,294 @@
+import { Question } from "@/constants/CourseData";
+import { recordQuestionListened } from "@/lib/SpeakingListeningStats";
+import { Audio } from "expo-av";
+import { router } from "expo-router";
+import * as Speech from "expo-speech";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Animated, StyleSheet, View } from "react-native";
+import ConfirmDialog from "../ui/ConfirmDialog";
+import AudioPrompt from "./AudioPrompt";
+import MultipleChoiceMode from "./MultipleChoiceMode";
+import ProgressHeader from "./ProgressHeader";
+
+interface WrongQuestion {
+  english: string;
+  mandarin: {
+    hanzi: string;
+    pinyin: string;
+  };
+  attempts: string;
+}
+
+export interface LessonStats {
+  correctAnswers: number;
+  totalQuestions: number;
+  accuracy: number;
+  wrongQuestions?: WrongQuestion[];
+}
+
+export default function LessonContent({
+  questions,
+  lessonId,
+}: {
+  questions: Question[];
+  lessonId: string;
+}) {
+  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
+  const [exitConfirmVisible, setExitConfirmVisible] = useState(false);
+  const [showMandarin, setShowMandarin] = useState(false);
+  const [selectedOption, setSelectedOption] = useState<number | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [showResult, setShowResult] = useState(false);
+  const [hasListenedToAudio, setHasListenedToAudio] = useState(false);
+  const [isCorrect, setIsCorrect] = useState(false);
+  const [attemptCount, setAttemptCount] = useState(0);
+  const [isRecognizing, setIsRecognizing] = useState(false);
+  const recordingRef = useRef<Audio.Recording | null>(null);
+  const [transcription, setTranscription] = useState<{
+    expected: String;
+    said: string;
+  } | null>(null);
+
+  const currentQuestion = useMemo(
+    () => questions[currentQuestionIndex],
+    [questions, currentQuestionIndex],
+  );
+
+  const [isSpeechPlaying, setIsSpeechPlaying] = useState(false);
+
+  // Lesson Completion
+  const [showCompleteScreen, setShowCompleteScreen] = useState(false);
+  const [lessonStats, setLessonStats] = useState<LessonStats | null>(null);
+  const [questionAttempts, setQuestionAttempts] = useState<
+    Record<number, number>
+  >({});
+  const [correctAnswersCount, setCorrectAnswersCount] = useState(0);
+  const [wrongQuestions, setWrongQuestions] = useState<Set<number>>(new Set());
+
+  const fadeAnim = useRef(new Animated.Value(0)).current; // Opacity for pinyin/hanzi
+  const scaleAnim = useRef(new Animated.Value(1)).current;
+  const optionAnimValue = useRef(new Animated.Value(0)).current;
+  const audioSectionAnimHeight = useRef(new Animated.Value(400)).current;
+  const optionSelectionAnim = useRef(new Animated.Value(0)).current;
+  const instructionOpacity = useRef(new Animated.Value(1)).current;
+  const listeningOpacity = useRef(new Animated.Value(0)).current;
+  const listeningScale = useRef(new Animated.Value(0.95)).current; // 0.95 -> 1.05 -> 1.00
+  const [hasStartedFirstPlay, setHasStartedFirstPlay] = useState(false);
+
+  const progress = ((currentQuestionIndex + 1) / questions.length) * 100;
+
+  useEffect(() => {
+    if (isSpeechPlaying && !hasStartedFirstPlay && !hasListenedToAudio) {
+      setHasStartedFirstPlay(true);
+      Animated.parallel([
+        Animated.timing(instructionOpacity, {
+          toValue: 0,
+          duration: 200,
+          useNativeDriver: true,
+        }),
+        Animated.timing(instructionOpacity, {
+          toValue: 1,
+          duration: 250,
+          useNativeDriver: true,
+        }),
+
+        Animated.sequence([
+          Animated.timing(listeningScale, {
+            toValue: 1.05,
+            duration: 150,
+            useNativeDriver: true,
+          }),
+        ]),
+        Animated.timing(listeningScale, {
+          toValue: 1,
+          duration: 150,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }
+  }, [isSpeechPlaying, hasStartedFirstPlay, hasListenedToAudio]);
+
+  const finishListening = () => {
+    if (hasListenedToAudio) return;
+
+    setHasListenedToAudio(true);
+    setIsSpeechPlaying(false);
+    void recordQuestionListened();
+
+    Animated.parallel([
+      Animated.timing(audioSectionAnimHeight, {
+        toValue: 200,
+        duration: 800,
+        useNativeDriver: false,
+      }),
+      Animated.timing(optionAnimValue, {
+        toValue: 1,
+        duration: 800,
+        delay: 200,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  };
+
+  const playAudio = () => {
+    const textToSpeak =
+      currentQuestion.mandarin.hanzi || currentQuestion.mandarin.pinyin;
+
+    if (isSpeechPlaying) {
+      Speech.stop();
+      setIsSpeechPlaying(false);
+      return;
+    }
+
+    setIsSpeechPlaying(true);
+    Speech.speak(textToSpeak, {
+      language: "zh-CN",
+      onDone: () => {
+        setIsSpeechPlaying(false);
+        finishListening();
+      },
+      onStopped: () => {
+        setIsSpeechPlaying(false);
+      },
+
+      onError: () => {
+        setIsSpeechPlaying(false);
+      },
+    });
+  };
+
+  return (
+    <View style={styles.container}>
+      <ConfirmDialog
+        visible={exitConfirmVisible}
+        title={"Exit Practice"}
+        description={
+          "Are you sure you want to quit? Your progress will be lost."
+        }
+        onConfirm={() => {
+          setExitConfirmVisible(false);
+
+          // TODO: stop what we were doing
+
+          router.push("/lessons");
+        }}
+        onCancel={() => setExitConfirmVisible(false)}
+      />
+      <ProgressHeader
+        progress={progress}
+        currentCount={currentQuestionIndex + 1}
+        onClose={() => setExitConfirmVisible(true)}
+        totalCount={questions.length}
+      />
+
+      {/* Main Content */}
+      <View style={styles.content}>
+        <Animated.View
+          style={[
+            styles.audioSection,
+            {
+              backgroundColor: "#f9fafb",
+              minHeight: audioSectionAnimHeight,
+              flex: hasListenedToAudio ? 0 : 1,
+              justifyContent: "center",
+              opacity: isLoading || showResult ? 0.6 : 1,
+            },
+          ]}
+          pointerEvents={isLoading || showResult ? "none" : "auto"}
+        >
+          <AudioPrompt
+            isPlaying={isSpeechPlaying}
+            isRecognizing={isRecognizing}
+            hasListenedToAudio={hasListenedToAudio}
+            onPlay={playAudio}
+            onStartRecord={() => {}}
+            onStopRecord={() => {}}
+            onRevealMandarin={() => {}}
+            currentQuestion={currentQuestion}
+            showMandarin={showMandarin}
+            selectedOption={selectedOption}
+            scaleAnim={scaleAnim}
+            instructionOpacity={instructionOpacity}
+            listeningOpacity={listeningOpacity}
+            listeningScale={listeningScale}
+            fadeAnim={fadeAnim}
+          />
+        </Animated.View>
+        {hasListenedToAudio && (
+          <Animated.View
+            style={[
+              styles.optionsSection,
+              {
+                opacity: Animated.multiply(
+                  optionAnimValue,
+                  isLoading || showResult ? 0.5 : 1,
+                ),
+                transform: [
+                  {
+                    translateY: optionAnimValue.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [30, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+            pointerEvents={isLoading || showResult ? "none" : "auto"}
+          >
+            {currentQuestion.type === "multiple_choice" && (
+              <MultipleChoiceMode
+                options={currentQuestion.options}
+                selectedOption={selectedOption}
+                handleOptionPress={() => {}}
+                optionSelectionAnim={optionSelectionAnim}
+                isLoading={isLoading}
+                showResult={showResult}
+              />
+            )}
+          </Animated.View>
+        )}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
+  content: {
+    flex: 1,
+    paddingHorizontal: 20,
+  },
+  audioSection: {
+    alignItems: "center",
+    marginBottom: 40,
+    padding: 20,
+    borderRadius: 16,
+    marginTop: 20,
+  },
+  optionsSection: {
+    flex: 1,
+    marginBottom: 30,
+  },
+  bottomSection: {
+    marginBottom: 20,
+  },
+  loadingContainer: {
+    alignItems: "center",
+    padding: 20,
+  },
+  loadingText: {
+    marginTop: 12,
+    fontSize: 16,
+  },
+  feedbackWrapper: {
+    position: "absolute",
+    bottom: 0,
+    left: 0,
+    right: 0,
+    paddingHorizontal: 20,
+    paddingBottom: 20,
+    zIndex: 1000,
+  },
+});
